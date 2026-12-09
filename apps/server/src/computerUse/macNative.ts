@@ -42,7 +42,7 @@ const LIBRARIES = {
   io: "/System/Library/Frameworks/ImageIO.framework/ImageIO",
 } as const;
 type Point = { readonly x: number; readonly y: number };
-export type PointerWindow = { readonly id: number; readonly bounds: Rect };
+export type PointerWindow = { readonly id: number; readonly bounds: Rect; readonly layer?: number };
 /** CGEventField values AppKit reads when it cannot ask the window server about an event. */
 const FIELD = {
   clickState: 1,
@@ -352,6 +352,8 @@ export async function loadMacNative() {
     for (const entry of toArray(list)) {
       const pid = toNumber(field(entry, "kCGWindowOwnerPID"));
       if (pid === null || (only !== undefined && pid !== only)) continue;
+      const alpha = toNumber(field(entry, "kCGWindowAlpha"));
+      if (alpha !== null && alpha <= 0) continue;
       const bounds = field(entry, "kCGWindowBounds");
       const id = toNumber(field(entry, "kCGWindowNumber"));
       const rect = {
@@ -742,6 +744,17 @@ export async function loadMacNative() {
             selected: toString(attribute(focused, "AXSelectedText")),
           }
         : null;
+    },
+    /** Whether `pid`'s focused element (or a close ancestor) is a secure/password field. */
+    focusedIsSecure(pid: number): boolean {
+      let current = attribute(application(pid), "AXFocusedUIElement");
+      for (let level = 0; current && level < 4; level++) {
+        const role = toString(attribute(current, "AXRole")) ?? "";
+        const subrole = toString(attribute(current, "AXSubrole")) ?? "";
+        if (/password|secure/i.test(`${role} ${subrole}`)) return true;
+        current = attribute(current, "AXParent");
+      }
+      return false;
     },
     /** Top-level menu bar items of `pid`. xa11y's tree omits the menu bar. */
     menuBar(pid: number): MenuItem[] {

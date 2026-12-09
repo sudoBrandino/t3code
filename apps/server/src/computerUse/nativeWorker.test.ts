@@ -8,6 +8,7 @@ import {
   agentMenuBar,
   backgroundAction,
   clickNeedsPointer,
+  createSessionActivation,
   expansionState,
   findShortcut,
   identityMatches,
@@ -320,4 +321,74 @@ it.each([
   ["tree_item", null, undefined],
 ] as const)("shows a %s with expanded=%s as %s", (role, expanded, state) => {
   expect(expansionState(role, expanded)).toBe(state);
+});
+
+it("holds synthetic activation across steps, re-activates after forget, and never deactivates a frontmost app", async () => {
+  const events: string[] = [];
+  let frontmost: number | undefined = 10;
+  const activation = createSessionActivation(
+    {
+      frontmostPid: () => frontmost,
+      postActivation: (pid, window, active) =>
+        events.push(`act:${pid}:${window.id}:${active ? "on" : "off"}`),
+      postKeyWindowClick: (pid, window) => events.push(`key:${pid}:${window.id}`),
+    },
+    async () => {},
+  );
+  const main = { id: 1, bounds: { x: 0, y: 0, width: 400, height: 300 }, layer: 0 };
+  const popup = { id: 2, bounds: { x: 20, y: 80, width: 150, height: 200 }, layer: 101 };
+  const second = { id: 3, bounds: { x: 500, y: 0, width: 400, height: 300 }, layer: 0 };
+
+  await activation.activate(42, main);
+  await activation.activate(42, main);
+  await activation.activate(42, popup);
+  await activation.activate(42, second);
+  expect(activation.isActive(42)).toBe(true);
+  await activation.deactivate();
+  expect(activation.isActive(42)).toBe(false);
+  expect(events).toEqual(["act:42:1:on", "key:42:1", "key:42:3", "act:42:3:off"]);
+
+  // After a real activation cycle (focus guard sends app back), forget() forces re-activation.
+  events.length = 0;
+  await activation.activate(42, main);
+  activation.forget(42);
+  await activation.activate(42, main);
+  activation.deactivateSync();
+  expect(events).toEqual(["act:42:1:on", "key:42:1", "act:42:1:on", "key:42:1", "act:42:1:off"]);
+
+  // First activation on a popup names a durable layer-0 window, and a later step on that
+  // normal window still sends the key-window click since popup activation skipped it.
+  events.length = 0;
+  await activation.activate(42, popup, main);
+  await activation.activate(42, main);
+  await activation.deactivate();
+  expect(events).toEqual(["act:42:1:on", "key:42:1", "act:42:1:off"]);
+
+  // SIGTERM (deactivateSync) during an in-flight async deactivate still posts deactivation once.
+  events.length = 0;
+  let resumeSettle!: () => void;
+  const inflight = createSessionActivation(
+    {
+      frontmostPid: () => frontmost,
+      postActivation: (pid, window, active) =>
+        events.push(`act:${pid}:${window.id}:${active ? "on" : "off"}`),
+      postKeyWindowClick: (pid, window) => events.push(`key:${pid}:${window.id}`),
+    },
+    () => new Promise<void>((resolve) => (resumeSettle = resolve)),
+  );
+  const activating = inflight.activate(42, main);
+  resumeSettle();
+  await activating;
+  const deactivating = inflight.deactivate();
+  inflight.deactivateSync();
+  resumeSettle();
+  await deactivating;
+  expect(events).toEqual(["act:42:1:on", "key:42:1", "act:42:1:off"]);
+
+  // If the user brings the app forward before deactivate, never send synthetic deactivation.
+  events.length = 0;
+  await activation.activate(42, main);
+  frontmost = 42;
+  await activation.deactivate();
+  expect(events).toEqual(["act:42:1:on", "key:42:1"]);
 });

@@ -1,4 +1,5 @@
 import { expect, it } from "@effect/vitest";
+import { windowFor } from "./pointerEvents.ts";
 import { captureToScreen, pointerTarget } from "./pointerTarget.ts";
 
 it("keeps logical coordinates on displays above or left of the main display", () => {
@@ -49,4 +50,32 @@ it("maps capture pixels to screen points through Retina scale and the 1600 px do
     { x: NaN, y: 10 },
   ])
     expect(captureToScreen(capture, pixel)).toBeUndefined();
+});
+
+it("prefers layer-0 windows over overlays, supports floating/modal/popup panels, and refuses points outside a matched window", () => {
+  const overlay = { id: 30, layer: 3, bounds: { x: 100, y: 100, width: 600, height: 400 } };
+  const status = { id: 25, layer: 25, bounds: { x: 0, y: 0, width: 100, height: 24 } };
+  const popup = { id: 20, layer: 101, bounds: { x: 720, y: 150, width: 180, height: 220 } };
+  const main = { id: 10, layer: 0, bounds: { x: 100, y: 100, width: 600, height: 400 } };
+  const desktop = { id: 1, layer: -1, bounds: { x: 0, y: 0, width: 2000, height: 1200 } };
+  const windows = [overlay, status, popup, main, desktop];
+
+  // Layer 0 wins a same-frame tie over a higher-layer overlay listed ahead of it.
+  expect(windowFor(windows, main.bounds, { x: 150, y: 200 })).toEqual({
+    id: 10,
+    bounds: main.bounds,
+    layer: 0,
+  });
+  // A point outside the matched AX window returns undefined rather than routing to another window.
+  expect(windowFor(windows, main.bounds, { x: 750, y: 200 })).toBeUndefined();
+  // Matching a popup's AX bounds picks the popup window with its layer preserved.
+  expect(windowFor(windows, popup.bounds, { x: 750, y: 200 })).toEqual({
+    id: 20,
+    bounds: popup.bounds,
+    layer: 101,
+  });
+  // Without AX bounds, normal windows beat overlays, panels work outside them, and status/desktop layers are ignored.
+  expect(windowFor(windows, null, { x: 150, y: 200 })?.id).toBe(10);
+  expect(windowFor(windows, null, { x: 750, y: 200 })?.id).toBe(20);
+  expect(windowFor(windows, null, { x: 50, y: 10 })).toBeUndefined();
 });

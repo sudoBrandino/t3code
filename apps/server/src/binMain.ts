@@ -20,6 +20,8 @@ export async function runCliCommand() {
   if (command === "__computer-use") {
     const { runComputerUseWorker } = await import("./computerUse/nativeWorker.ts");
     await runComputerUseWorker(process.argv[3] === "--session");
+    await new Promise<void>((resolve) => process.stdout.write("", () => resolve()));
+    process.exit(0);
   } else if (command === "__document-text") {
     const { extractDocumentText } = await import("./provider/documentTextWorker.ts");
     try {

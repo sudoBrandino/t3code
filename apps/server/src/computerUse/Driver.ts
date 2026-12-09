@@ -78,14 +78,29 @@ function start(execPath: string, args: string[], env: NodeJS.ProcessEnv): Sessio
   let pending:
     | { resolve: (response: WorkerResponse) => void; reject: (error: ComputerUseError) => void }
     | undefined;
+  let killEscalation: ReturnType<typeof setTimeout> | undefined;
+  const escalateKill = (delayMs: number) => {
+    if (killEscalation) return;
+    killEscalation = setTimeout(() => child.kill("SIGKILL"), delayMs);
+    killEscalation.unref();
+  };
   const stop = (error: ComputerUseError) => {
-    stopped ??= error;
-    child.kill("SIGKILL");
+    if (stopped) {
+      pending?.reject(stopped);
+      return;
+    }
+    stopped = error;
+    // Give the worker a brief window to release held synthetic activation on SIGTERM
+    // before escalating to SIGKILL (needed when wedged in a native call).
+    child.kill("SIGTERM");
+    escalateKill(250);
     pending?.reject(stopped);
   };
   const closed = new Promise<void>((resolve) =>
     child.once("close", () => {
-      stop(failure("worker_exit"));
+      clearTimeout(killEscalation);
+      stopped ??= failure("worker_exit");
+      pending?.reject(stopped);
       resolve();
     }),
   );
@@ -150,7 +165,15 @@ function start(execPath: string, args: string[], env: NodeJS.ProcessEnv): Sessio
         }),
       ),
     close: () => {
-      stop(failure("worker_exit"));
+      if (!stopped && !pending) {
+        // Let an idle session worker exit on stdin EOF so it can release held
+        // synthetic activation cleanly, falling back to SIGKILL if it stalls.
+        stopped = failure("worker_exit");
+        child.stdin.end();
+        escalateKill(500);
+      } else {
+        stop(failure("worker_exit"));
+      }
       return closed;
     },
     claim: () => {

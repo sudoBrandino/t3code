@@ -117,7 +117,10 @@ export function focusGuardFor(request: WorkerRequest): "arm" | "disarm" | "keep"
  * app whenever it comes forward on its own, as apps do on launch, reopen, or some accessibility
  * actions. Native failures turn the guard off rather than fail the request.
  */
-export function makeFocusGuard(desktop: FocusDesktop) {
+export function makeFocusGuard(
+  desktop: FocusDesktop,
+  hooks?: { readonly onTargetFront?: (pid: number) => void },
+) {
   let previous: FrontProcess | undefined;
   let target: number | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -172,6 +175,7 @@ export function makeFocusGuard(desktop: FocusDesktop) {
     trackSwitcher();
     trackClick();
     const front = desktop.frontProcess();
+    if (target !== undefined && front?.pid === target) hooks?.onTargetFront?.(target);
     const move = focusMove({
       target,
       previous: previous?.pid,

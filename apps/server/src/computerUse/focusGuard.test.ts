@@ -4,6 +4,7 @@ import {
   focusGuardFor,
   type FocusObservation,
   focusMove,
+  makeFocusGuard,
   MAX_RESTORES,
   pointerOnApp,
 } from "./focusGuard.ts";
@@ -112,4 +113,37 @@ it.each([
   ["keep", "a snapshot", snapshot],
 ] as const)("%ss the focus guard for %s", (mode, _, request) => {
   expect(focusGuardFor(request)).toBe(mode);
+});
+
+it("notifies onTargetFront only when the target takes the front, not when uncover raises the user's window", () => {
+  const seen: number[] = [];
+  let front = { pid: USER, psn: 1n };
+  let stack = [window(1, TARGET, 0), window(2, USER, 0)];
+  const guard = makeFocusGuard(
+    {
+      frontProcess: () => front,
+      stack: () => stack,
+      bringToFront: () => true,
+      secondsSinceUserClick: () => 10,
+      pointer: () => ({ x: 500, y: 500 }),
+      keyHeld: () => false,
+    },
+    { onTargetFront: (pid) => seen.push(pid) },
+  );
+  try {
+    guard.arm();
+    guard.watch(TARGET);
+    // Target covers user's window without taking front: uncover fires, onTargetFront must not.
+    guard.finish();
+    expect(seen).toEqual([]);
+    expect(guard.takeSentBack()).toBe(true);
+
+    // Target actually takes front: onTargetFront must fire so held activation is forgotten.
+    front = { pid: TARGET, psn: 2n };
+    stack = [window(1, TARGET, 0), window(2, USER, 0)];
+    guard.finish();
+    expect(seen).toEqual([TARGET]);
+  } finally {
+    guard.disarm();
+  }
 });

@@ -14,6 +14,7 @@ import { loadMacNative, type MacNative, type MenuItem, type PointerWindow } from
 import {
   clickTransitions,
   dragTransitions,
+  PANEL_LAYERS,
   type Transition,
   wheelDeltas,
   windowFor,
@@ -628,19 +629,21 @@ async function captureWindow(
   const target = rooted
     ? (window?.bounds ?? null)
     : (window?.bounds ?? (await app.children()).find(isWindow)?.bounds ?? null);
-  const windows = native.windows(app.pid).filter((item) => item.layer === 0);
+  const listed = native.windows(app.pid);
+  const normal = listed.filter((item) => item.layer === 0);
+  const panels = listed.filter((item) => PANEL_LAYERS.has(item.layer));
+  const matchesTarget = (item: (typeof listed)[number]) =>
+    target !== null &&
+    Math.abs(item.bounds.x - target.x) < 2 &&
+    Math.abs(item.bounds.y - target.y) < 2 &&
+    Math.abs(item.bounds.width - target.width) < 2 &&
+    Math.abs(item.bounds.height - target.height) < 2;
   const match =
-    (target &&
-      windows.find(
-        (item) =>
-          Math.abs(item.bounds.x - target.x) < 2 &&
-          Math.abs(item.bounds.y - target.y) < 2 &&
-          Math.abs(item.bounds.width - target.width) < 2 &&
-          Math.abs(item.bounds.height - target.height) < 2,
-      )) ||
+    (target && (normal.find(matchesTarget) ?? panels.find(matchesTarget))) ||
     (rooted || window
       ? undefined
-      : windows.find((item) => item.bounds.width >= 100 && item.bounds.height >= 100));
+      : (normal.find((item) => item.bounds.width >= 100 && item.bounds.height >= 100) ??
+        panels.find((item) => item.bounds.width >= 100 && item.bounds.height >= 100)));
   if (!match) return { ok: false, code: "capture_requires_foreground" };
   const file = NodePath.join(NodeOS.tmpdir(), captureFileName(process.pid, match.id));
   try {
@@ -764,6 +767,10 @@ async function pressKey(
   native: MacNative,
   pid: number,
   action: Extract<ComputerAction, { kind: "key" }>,
+  options?: {
+    readonly ensureActive?: () => Promise<void>;
+    readonly checkSecure?: () => boolean;
+  },
 ): Promise<WorkerResponse> {
   const chord = parseKeyChord(action.key);
   if (!chord) return { ok: false, code: "unsupported_action" };
@@ -785,6 +792,12 @@ async function pressKey(
       }
     }
   }
+  // Allow Escape and Tab / Shift+Tab so an autofocused password field never strands the agent.
+  const isFocusEscape =
+    (chord.keyCode === 53 && chord.modifiers.length === 0) ||
+    (chord.keyCode === 48 && chord.modifiers.every((modifier) => modifier === "shift"));
+  if (!isFocusEscape && options?.checkSecure?.()) return { ok: false, code: "unsupported_action" };
+  await options?.ensureActive?.();
   let flags = 0;
   for (const modifier of chord.modifiers) {
     flags |= parseKeyChord(`${modifier}+a`)!.flags;
@@ -814,47 +827,114 @@ const asPoint = (tuple: readonly [number, number] | undefined): Point | undefine
 // input that must not raise its window, and the input before the deactivation.
 const ACTIVATION_SETTLE_MS = 150;
 
+export type ActivationDesktop = Pick<
+  MacNative,
+  "frontmostPid" | "postActivation" | "postKeyWindowClick"
+>;
+
 /**
- * Runs `post` while a background app believes it is active with `window` as key, then tells it it
- * is inactive again: a press to a believed-inactive app raises its window, Chromium drops mouse
- * moves unless its window is key, and keys go to the key window even when accessibility focused an
- * element in another. The front app is never told anything.
+ * Holds synthetic background activation across batch steps and deactivates once
+ * before the closing snapshot or session end, without notifying the front app.
  */
-async function whileActive<A>(
-  native: MacNative,
-  pid: number,
-  window: PointerWindow | undefined,
-  post: () => Promise<A>,
-): Promise<A> {
-  const activate = window !== undefined && native.frontmostPid() !== pid;
-  try {
-    if (activate) {
-      native.postActivation(pid, window, true);
-      native.postKeyWindowClick(pid, window);
-      await NodeTimersPromises.setTimeout(ACTIVATION_SETTLE_MS);
+export function createSessionActivation(
+  desktop: ActivationDesktop,
+  settle: (ms: number) => Promise<void> = (ms) => NodeTimersPromises.setTimeout(ms),
+) {
+  let held:
+    | { readonly pid: number; readonly window: PointerWindow; readonly keyed: boolean }
+    | undefined;
+  let releasing: { readonly pid: number; readonly window: PointerWindow } | undefined;
+
+  const deactivate = async (): Promise<void> => {
+    if (!held) return;
+    const current = held;
+    held = undefined;
+    if (desktop.frontmostPid() === current.pid) return;
+    releasing = current;
+    try {
+      await settle(ACTIVATION_SETTLE_MS);
+      if (releasing !== current) return;
+      releasing = undefined;
+      if (desktop.frontmostPid() === current.pid) return;
+      desktop.postActivation(current.pid, current.window, false);
+    } finally {
+      if (releasing === current) releasing = undefined;
     }
-    return await post();
-  } finally {
-    if (activate) {
-      await NodeTimersPromises.setTimeout(ACTIVATION_SETTLE_MS);
-      native.postActivation(pid, window, false);
+  };
+
+  /** Synchronous release for SIGTERM teardown, including during an in-flight settle. */
+  const deactivateSync = (): void => {
+    const current = held ?? releasing;
+    held = undefined;
+    releasing = undefined;
+    if (!current || desktop.frontmostPid() === current.pid) return;
+    desktop.postActivation(current.pid, current.window, false);
+  };
+
+  /** Clears held state after a real activation/deactivation cycle so later steps re-activate. */
+  const forget = (pid?: number): void => {
+    if (held && (pid === undefined || held.pid === pid)) held = undefined;
+  };
+
+  const activate = async (
+    pid: number,
+    window: PointerWindow | undefined,
+    activationWindow?: PointerWindow,
+  ): Promise<void> => {
+    if (window === undefined) return;
+    if (desktop.frontmostPid() === pid) {
+      if (held && held.pid !== pid) await deactivate();
+      else held = undefined;
+      return;
     }
-  }
+    const isNormal = (window.layer ?? 0) === 0;
+    if (held && held.pid === pid) {
+      if (!isNormal || (held.window.id === window.id && held.keyed)) return;
+      desktop.postKeyWindowClick(pid, window);
+      held = { pid, window, keyed: true };
+      await settle(ACTIVATION_SETTLE_MS);
+      return;
+    }
+    if (held) await deactivate();
+    // When first activating for a transient popup/panel, name a durable layer-0 window
+    // if one exists so later deactivation still addresses a live window.
+    const named = isNormal ? window : (activationWindow ?? window);
+    desktop.postActivation(pid, named, true);
+    if (isNormal) desktop.postKeyWindowClick(pid, window);
+    held = { pid, window: named, keyed: isNormal };
+    await settle(ACTIVATION_SETTLE_MS);
+  };
+
+  return {
+    activate,
+    deactivate,
+    deactivateSync,
+    forget,
+    isActive: (pid: number) => held?.pid === pid,
+  };
 }
+export type SessionActivation = ReturnType<typeof createSessionActivation>;
+
+/** Durable layer-0 window to name in synthetic activation events when targeting a panel. */
+const durableWindow = (native: MacNative, pid: number, window: PointerWindow | undefined) =>
+  !window || (window.layer ?? 0) === 0
+    ? undefined
+    : native.windows(pid).find((candidate) => candidate.layer === 0);
 
 /** Posts pointer transitions to the app one by one, pacing them as a person would. */
-const postTransitions = (
+const postTransitions = async (
   native: MacNative,
+  activation: SessionActivation,
   pid: number,
   window: PointerWindow,
   transitions: readonly Transition[],
-) =>
-  whileActive(native, pid, window, async () => {
-    for (const [index, transition] of transitions.entries()) {
-      if (index > 0) await NodeTimersPromises.setTimeout(transition.kind === "drag" ? 16 : 40);
-      native.postMouse(pid, window, transition.point, transition);
-    }
-  });
+) => {
+  await activation.activate(pid, window, durableWindow(native, pid, window));
+  for (const [index, transition] of transitions.entries()) {
+    if (index > 0) await NodeTimersPromises.setTimeout(transition.kind === "drag" ? 16 : 40);
+    native.postMouse(pid, window, transition.point, transition);
+  }
+};
 
 /**
  * The window to make key before posting keys to an element of `window`, or
@@ -868,6 +948,19 @@ const keyWindowFor = (native: MacNative, pid: number, window: Element | undefine
   return windowFor(native.windows(pid), bounds, centre);
 };
 
+/** The window to activate for untargeted keys when no window of `app` is active yet. */
+async function untargetedKeyWindow(
+  native: MacNative,
+  app: App & { pid: number },
+): Promise<PointerWindow | undefined> {
+  const windows = (await app.children()).filter(isWindow);
+  if (windows.some((item) => item.active)) return undefined;
+  const primary = windows[0];
+  if (primary) return keyWindowFor(native, app.pid, primary);
+  const listed = native.windows(app.pid).find((item) => item.layer === 0);
+  return listed ? { id: listed.id, bounds: listed.bounds, layer: listed.layer } : undefined;
+}
+
 /**
  * Delivers a pointer-only step on an element to the app in the background:
  * through the pressable element at the point for a single left click, else as
@@ -876,6 +969,7 @@ const keyWindowFor = (native: MacNative, pid: number, window: Element | undefine
  */
 async function postPointer(
   native: MacNative,
+  activation: SessionActivation,
   pid: number,
   window: PointerWindow,
   point: Point,
@@ -900,6 +994,7 @@ async function postPointer(
   }
   await postTransitions(
     native,
+    activation,
     pid,
     window,
     action.kind === "click"
@@ -953,6 +1048,7 @@ async function runPointer(
 async function pointerGesture(
   xa11y: Xa11y,
   native: MacNative,
+  activation: SessionActivation,
   app: App & { pid: number },
   request: Extract<WorkerRequest, { kind: "action" }>,
   source: Resolved | undefined,
@@ -969,7 +1065,7 @@ async function pointerGesture(
       return { ok: false, code: "target_changed" };
     for (const point of [screen.from, screen.to])
       if (point && !within(point, live.bounds)) return { ok: false, code: "target_changed" };
-    captured = { id: live.id, bounds: live.bounds };
+    captured = { id: live.id, bounds: live.bounds, layer: live.layer };
     window ??= (await app.children()).find(
       (item) => isWindow(item) && !!item.bounds && sameWindowBounds(item.bounds, live.bounds),
     );
@@ -983,6 +1079,7 @@ async function pointerGesture(
       // Never an accessibility press: it would land at the element's centre, not the point.
       await postTransitions(
         native,
+        activation,
         app.pid,
         target,
         action.kind === "click_at"
@@ -991,6 +1088,7 @@ async function pointerGesture(
       );
       return { ok: true, via: "pointer_event" };
     }
+    await activation.deactivate();
     return runPointer(xa11y, native, request, [at], async (input) => {
       if (action.kind === "click_at")
         await input.click([at.x, at.y], { button: action.button, count: action.count });
@@ -1025,9 +1123,10 @@ async function pointerGesture(
       (request.drop && windowFor(windows, dropWindow?.bounds ?? null, to)?.id !== target.id)
     )
       return { ok: false, code: "input_requires_foreground" };
-    await postTransitions(native, app.pid, target, dragTransitions(from, to));
+    await postTransitions(native, activation, app.pid, target, dragTransitions(from, to));
     return { ok: true, via: "pointer_event" };
   }
+  await activation.deactivate();
   return runPointer(xa11y, native, request, [from, to], async () => {
     let at = from;
     native.postDrag(at, "down");
@@ -1118,6 +1217,7 @@ function postText(native: MacNative, pid: number, text: string) {
  */
 async function typeText(
   native: MacNative,
+  activation: SessionActivation,
   pid: number,
   { element, window }: Resolved,
   target: ElementTarget,
@@ -1136,14 +1236,14 @@ async function typeText(
     await element.setValue(action.text);
     return (await took()) ? { ok: true, via: "accessibility" } : { ok: false, code: "failed" };
   }
-  const keyed = await whileActive(native, pid, keyWindowFor(native, pid, window), async () => {
-    await focusElement(element);
-    // Focus can stay on another field, so trust a selection only where the target's value is.
-    const focus = native.focusedText(pid);
-    const selected = focus?.value === before ? focus.selected : null;
-    postText(native, pid, action.text);
-    return took(selected);
-  });
+  const keyWin = keyWindowFor(native, pid, window);
+  await activation.activate(pid, keyWin, durableWindow(native, pid, keyWin));
+  await focusElement(element);
+  // Focus can stay on another field, so trust a selection only where the target's value is.
+  const focus = native.focusedText(pid);
+  const selected = focus?.value === before ? focus.selected : null;
+  postText(native, pid, action.text);
+  const keyed = await took(selected);
   if (keyed) return { ok: true, via: "keyboard_event" };
   await element.typeText(action.text);
   return (await took()) ? { ok: true, via: "accessibility" } : { ok: false, code: "failed" };
@@ -1152,6 +1252,7 @@ async function typeText(
 async function act(
   xa11y: Xa11y,
   native: MacNative,
+  activation: SessionActivation,
   app: App & { pid: number },
   request: Extract<WorkerRequest, { kind: "action" }>,
 ): Promise<WorkerResponse> {
@@ -1171,20 +1272,31 @@ async function act(
   }
   if (action.kind === "key") {
     const target = resolved;
-    if (!target) return pressKey(native, app.pid, action);
-    return whileActive(native, app.pid, keyWindowFor(native, app.pid, target.window), async () => {
-      await focusElement(target.element);
-      return pressKey(native, app.pid, action);
-    });
+    if (!target) {
+      return pressKey(native, app.pid, action, {
+        checkSecure: () => native.focusedIsSecure(app.pid),
+        ensureActive: async () => {
+          if (!activation.isActive(app.pid))
+            await activation.activate(app.pid, await untargetedKeyWindow(native, app));
+        },
+      });
+    }
+    const keyWin = keyWindowFor(native, app.pid, target.window);
+    await activation.activate(app.pid, keyWin, durableWindow(native, app.pid, keyWin));
+    await focusElement(target.element);
+    return pressKey(native, app.pid, action);
   }
   if (action.kind === "type" && !request.target) {
     // Like press: keys go to whatever has focus. A value can only be replaced on a target.
-    if (action.replace) return { ok: false, code: "unsupported_action" };
+    if (action.replace || native.focusedIsSecure(app.pid))
+      return { ok: false, code: "unsupported_action" };
+    if (!activation.isActive(app.pid))
+      await activation.activate(app.pid, await untargetedKeyWindow(native, app));
     postText(native, app.pid, action.text);
     return { ok: true, via: "keyboard_event" };
   }
   if (action.kind === "click_at" || action.kind === "move_at" || action.kind === "drag")
-    return pointerGesture(xa11y, native, app, request, resolved);
+    return pointerGesture(xa11y, native, activation, app, request, resolved);
   if (!resolved) return { ok: false, code: "target_changed" };
   const { element, window } = resolved;
   if (action.kind === "type") {
@@ -1192,13 +1304,13 @@ async function act(
       return { ok: false, code: "unsupported_action" };
     if (!element.editable) {
       // Some fields, such as Slack's search box, take keys but not accessibility text.
-      await whileActive(native, app.pid, keyWindowFor(native, app.pid, window), async () => {
-        await focusElement(element);
-        postText(native, app.pid, action.text);
-      });
+      const keyWin = keyWindowFor(native, app.pid, window);
+      await activation.activate(app.pid, keyWin, durableWindow(native, app.pid, keyWin));
+      await focusElement(element);
+      postText(native, app.pid, action.text);
       return { ok: true, via: "keyboard_event" };
     }
-    return typeText(native, app.pid, resolved, request.target, action);
+    return typeText(native, activation, app.pid, resolved, request.target, action);
   }
   // foreground: true asks for the real pointer, so it skips accessibility shortcuts.
   const foreground = "foreground" in action && action.foreground === true;
@@ -1268,8 +1380,9 @@ async function act(
     const at = { x: point[0], y: point[1] };
     const target = windowFor(native.windows(app.pid), shown.window?.bounds ?? null, at);
     if (!target) return { ok: false, code: "input_requires_foreground" };
-    return postPointer(native, app.pid, target, at, action, !pointerOnly);
+    return postPointer(native, activation, app.pid, target, at, action, !pointerOnly);
   }
+  await activation.deactivate();
   // Real pointer input moves the user's cursor and lands on whatever window is
   // on top, so it runs only when the app is frontmost and owns the target point.
   return runPointer(xa11y, native, request, [{ x: point[0], y: point[1] }], async (input) => {
@@ -1323,6 +1436,7 @@ async function execute(
   request: WorkerRequest,
   stage: (value: FailureStage) => void,
   focusGuard: (native: MacNative) => FocusGuard,
+  sessionActivation: (native: MacNative) => SessionActivation,
 ): Promise<WorkerResponse> {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- This isolated CLI worker runs before an Effect runtime exists.
   if (process.platform !== "darwin") return { ok: false, code: "unavailable" };
@@ -1330,6 +1444,8 @@ async function execute(
   const xa11y = requireNative("@crowecawcaw/xa11y") as Xa11y;
   const { App } = xa11y;
   const native = await (nativeLibrary ??= loadMacNative());
+  const activation = sessionActivation(native);
+  if (request.kind !== "action") await activation.deactivate();
   if (request.kind === "permissions")
     return {
       ok: true,
@@ -1355,7 +1471,7 @@ async function execute(
     focus.watch(attached.pid);
     if (request.kind === "action") {
       stage("action");
-      return await act(xa11y, native, attached, request);
+      return await act(xa11y, native, activation, attached, request);
     }
     stage("element_tree");
     return await takeSnapshot(native, attached, request, stage);
@@ -1461,17 +1577,34 @@ function preload() {
 export async function runComputerUseWorker(session = false): Promise<void> {
   if (session) preload();
   let previousWasAction = false;
-  // One guard per session, so it keeps watching between the steps of a batch.
+  // One guard and activation tracker per session, spanning the steps of a batch.
   let guard: FocusGuard | undefined;
-  const focusGuard = (native: MacNative) => (guard ??= makeFocusGuard(native));
+  let activation: SessionActivation | undefined;
+  const sessionActivation = (native: MacNative) => (activation ??= createSessionActivation(native));
+  const focusGuard = (native: MacNative) =>
+    (guard ??= makeFocusGuard(native, {
+      onTargetFront: (pid) => activation?.forget(pid),
+    }));
+  const onTerm = () => {
+    try {
+      activation?.deactivateSync();
+    } finally {
+      guard?.disarm();
+      process.exit(0);
+    }
+  };
+  process.once("SIGTERM", onTerm);
   const respond = async (raw: string) => {
     let response: WorkerResponse;
     let stage: FailureStage = "request";
     try {
       const request = decodeRequest(raw);
-      // AX writes can return before the app handles its events. Yield before the
-      // final observation instead of depending on another process starting up.
-      if (previousWasAction && request.kind === "snapshot") await NodeTimersPromises.setTimeout(75);
+      // Release held synthetic activation before the closing observation settles so
+      // the app finishes any resign-active transitions before the tree is read.
+      if (previousWasAction && request.kind === "snapshot") {
+        await activation?.deactivate();
+        await NodeTimersPromises.setTimeout(75);
+      }
       previousWasAction = request.kind === "action";
       response = await execute(
         request,
@@ -1479,6 +1612,7 @@ export async function runComputerUseWorker(session = false): Promise<void> {
           stage = value;
         },
         focusGuard,
+        sessionActivation,
       );
     } catch (cause) {
       response = nativeFailure(cause, stage);
@@ -1508,6 +1642,11 @@ export async function runComputerUseWorker(session = false): Promise<void> {
     }
     if (!session) await respond(raw);
   } finally {
-    guard?.disarm();
+    try {
+      await activation?.deactivate().catch(() => undefined);
+    } finally {
+      process.off("SIGTERM", onTerm);
+      guard?.disarm();
+    }
   }
 }

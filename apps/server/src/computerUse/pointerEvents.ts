@@ -6,8 +6,8 @@ type Rect = {
   readonly height: number;
 };
 /** A window-server window an event can be addressed to. */
-type PointerWindow = { readonly id: number; readonly bounds: Rect };
-type ListedWindow = PointerWindow & { readonly layer: number };
+type PointerWindow = { readonly id: number; readonly bounds: Rect; readonly layer?: number };
+type ListedWindow = { readonly id: number; readonly bounds: Rect; readonly layer: number };
 
 /** One pointer event posted to an app: a transition of the virtual pointer at `point`. */
 export type Transition = {
@@ -24,23 +24,13 @@ const contains = (rect: Rect, point: Point) =>
   point.x < rect.x + rect.width &&
   point.y < rect.y + rect.height;
 
-/**
- * The window of the app that should receive input at `point`: the one whose
- * frame matches the element's accessibility window (within rounding), else the
- * app's topmost normal window under the point. `windows` is front to back, as
- * the window server lists it.
- */
-export function windowFor(
-  windows: readonly ListedWindow[],
-  axWindow: Rect | null,
-  point: Point,
-): PointerWindow | undefined {
-  const normal = windows.filter((window) => window.layer === 0);
-  // The closest frame wins; identical frames keep front-to-back order.
+/** Floating (3), modal (8) and pop-up menu (101) window layers that can own interactive UI. */
+export const PANEL_LAYERS = new Set([3, 8, 101]);
+
+const frameMatch = (windows: readonly ListedWindow[], axWindow: Rect): ListedWindow | undefined => {
   let matched: ListedWindow | undefined;
   let best = Number.POSITIVE_INFINITY;
-  for (const window of normal) {
-    if (!axWindow) break;
+  for (const window of windows) {
     const dx = Math.abs(window.bounds.x - axWindow.x);
     const dy = Math.abs(window.bounds.y - axWindow.y);
     const dw = Math.abs(window.bounds.width - axWindow.width);
@@ -50,9 +40,30 @@ export function windowFor(
       best = dx + dy + dw + dh;
     }
   }
-  const window = matched || normal.find((candidate) => contains(candidate.bounds, point));
+  return matched;
+};
+
+/**
+ * Window receiving input at `point`: matches `axWindow` (layer 0 before panel
+ * layers), else topmost normal then panel window containing `point`.
+ */
+export function windowFor(
+  windows: readonly ListedWindow[],
+  axWindow: Rect | null,
+  point: Point,
+): PointerWindow | undefined {
+  const normal = windows.filter((window) => window.layer === 0);
+  const panels = windows.filter((window) => PANEL_LAYERS.has(window.layer));
+  // Prefer normal windows on frame ties so higher-layer overlays cannot shadow them.
+  const matched = axWindow
+    ? (frameMatch(normal, axWindow) ?? frameMatch(panels, axWindow))
+    : undefined;
+  const window =
+    matched ??
+    normal.find((candidate) => contains(candidate.bounds, point)) ??
+    panels.find((candidate) => contains(candidate.bounds, point));
   return window && contains(window.bounds, point)
-    ? { id: window.id, bounds: window.bounds }
+    ? { id: window.id, bounds: window.bounds, layer: window.layer }
     : undefined;
 }
 
